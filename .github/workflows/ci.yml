@@ -18,4 +18,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e . pytest click pyyaml
       - name: Run CLI tests
-        run: python -m pytest tests/ -q
+        # tests/integration/ requires live credentials (engine API, real
+        # GitHub) — deterministic unit coverage is the CI contract; the
+        # live suite runs where credentials exist.
+        run: python -m pytest tests/ -q --ignore=tests/integration
