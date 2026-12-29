@@ -1378,6 +1378,14 @@ def _workflow_declares_input(repo: str, branch: str, name: str,
     stricter, but this answers the only question that matters before a
     paid dispatch: will the input be accepted AND forwarded).
     """
+    raw = _fetch_installed_workflow(repo, branch, timeout_s)
+    if raw is None:
+        return False
+    return bool(re.search(rf"^\s+{re.escape(name)}:\s*$", raw, re.M))
+
+
+def _fetch_installed_workflow(repo: str, branch: str,
+                              timeout_s: float = 30.0):
     r = subprocess.run(
         ["gh", "api", f"/repos/{repo}/contents/.github/workflows/"
          f"{WORKFLOW_FILENAME}?ref={branch}",
@@ -1385,13 +1393,33 @@ def _workflow_declares_input(repo: str, branch: str, name: str,
         capture_output=True, text=True, timeout=timeout_s,
     )
     if r.returncode != 0 or not (r.stdout or "").strip():
-        return False
+        return None
     import base64
     try:
-        raw = base64.b64decode("".join(r.stdout.split())).decode("utf-8")
+        return base64.b64decode("".join(r.stdout.split())).decode("utf-8")
     except Exception:
+        return None
+
+
+def _workflow_supports_correlation(repo: str, branch: str,
+                                   timeout_s: float = 30.0) -> bool:
+    """Full producer contract, not just the input declaration.
+
+    Declaring the input is necessary but not sufficient: the workflow
+    must (a) FORWARD the input to the action and (b) upload the
+    execution-receipt artifact the binding reads. Three template markers
+    are checked; a workflow with the input but no forwarding/upload
+    would accept the dispatch and produce an unbindable run.
+    """
+    raw = _fetch_installed_workflow(repo, branch, timeout_s)
+    if raw is None:
         return False
-    return bool(re.search(rf"^\s+{re.escape(name)}:\s*$", raw, re.M))
+    input_declared = bool(
+        re.search(r"^\s+client-ref:\s*$", raw, re.M))
+    forwarded = bool(re.search(
+        r"client-ref:\s*\$\{\{\s*inputs\.client-ref\s*\}\}", raw))
+    uploads_receipt = RECEIPT_ARTIFACT_NAME in raw
+    return input_declared and forwarded and uploads_receipt
 
 
 RECEIPT_ARTIFACT_NAME = "outrider-execution-receipt"
@@ -1495,13 +1523,16 @@ def _receipt_identity_ok(receipt: dict, run: dict,
     """
     if str(receipt.get("client_ref") or "") != str(client_ref):
         return False
-    run_id = str(run.get("id"))
+    # STRICT: all three identity fields must be present and matching.
+    # A receipt without a run id or attempt cannot prove which execution
+    # it describes (a re-run shares the run id; attempts distinguish
+    # them) — absence is not a match, it is an unbindable receipt.
     receipt_run = str(receipt.get("github_run_id") or "")
-    if receipt_run and receipt_run != run_id:
+    if receipt_run != str(run.get("id")):
         return False
     attempt = str(run.get("run_attempt") or "1")
     receipt_attempt = str(receipt.get("github_run_attempt") or "")
-    if receipt_attempt and receipt_attempt != attempt:
+    if receipt_attempt != attempt:
         return False
     return True
 
@@ -1916,7 +1947,7 @@ def handle_outrider_trigger(
         # --wait makes correlation REQUIRED: an install that doesn't
         # declare the input would run a PAID dispatch whose run can never
         # be bound. Refuse before spending, not after.
-        if not _workflow_declares_input(resolved_repo, branch, "client-ref"):
+        if not _workflow_supports_correlation(resolved_repo, branch):
             raise click.ClickException(
                 f"{resolved_repo}'s installed outrider.yml does not declare "
                 f"the client-ref input, so --wait could never bind this "
@@ -2040,9 +2071,16 @@ def handle_outrider_trigger(
         click.echo(f"  fidelity-policy: {fidelity_policy}")
 
     dispatch_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    required_inputs = (
+        ("mode", "lead-content") if brief_text is not None else ())
+    if wait:
+        # --wait makes the correlation input non-droppable: the 422
+        # self-heal must not silently dispatch without it (that run could
+        # never be bound — a paid, unbindable dispatch).
+        required_inputs = tuple(required_inputs) + ("client-ref",)
     ok, stderr, dropped = _dispatch_with_input_fallback(
         resolved_repo, branch, inputs,
-        required=("mode", "lead-content") if brief_text is not None else (),
+        required=required_inputs,
     )
     if not ok:
         hint = ""
@@ -2098,6 +2136,10 @@ def handle_outrider_trigger(
             f"--client-ref {client_ref}")
         return
 
+    # ── --wait: bind by receipt, not by list order ──
+    _wait_and_bind(resolved_repo, client_ref, dispatch_iso, wait_minutes)
+
+
 def _wait_and_bind(repo: str, client_ref: str, dispatch_iso: str,
                    wait_minutes: int) -> dict:
     """Read-only: poll ONE workflow for the run bound to ``client_ref``.
@@ -2114,10 +2156,13 @@ def _wait_and_bind(repo: str, client_ref: str, dispatch_iso: str,
     while time.monotonic() < deadline:
         runs = _gh_runs_created_since(repo, dispatch_iso)
         receipts = {}
-        terminal = [r for r in runs if r.get("status") == "completed"]
-        for r in terminal:
-            receipts[r["id"]] = _gh_receipt_for_run(repo, r["id"])
-        verdict = bind_dispatch_runs(client_ref, dispatch_iso, terminal,
+        for r in runs:
+            if r.get("status") == "completed":
+                receipts[r["id"]] = _gh_receipt_for_run(repo, r["id"])
+        # ALL candidate runs go in — the binder itself distinguishes
+        # terminal from outstanding; pre-filtering here would hide
+        # still-running candidates and let a premature bind through.
+        verdict = bind_dispatch_runs(client_ref, dispatch_iso, runs,
                                      receipts)
         if verdict["verdict"] == "bound":
             run, receipt = verdict["run"], verdict["receipt"]
@@ -2175,9 +2220,6 @@ def handle_outrider_bind(repo, client_ref, since, wait_minutes):
                f"client-ref {client_ref} (read-only; nothing is "
                f"dispatched)…")
     return _wait_and_bind(resolved_repo, client_ref, since, wait_minutes)
-
-
-    _wait_and_bind(resolved_repo, client_ref, dispatch_iso, wait_minutes)
 
 
 # ─── set-provider-secret ──────────────────────────────────────────────────

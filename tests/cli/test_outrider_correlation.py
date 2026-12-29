@@ -26,10 +26,17 @@ def _run(rid, created_at, status="completed", attempt=1):
             "status": status, "conclusion": "success", "run_attempt": attempt}
 
 
-def _receipt(ref):
-    return {"client_ref": ref, "status": "branch_pushed_no_pr",
-            "branch": "remyx-recommendation/x",
-            "base_sha": "a" * 40, "head_sha": "b" * 40}
+def _receipt(ref, run_id=None, attempt="1"):
+    # Strict binding requires the FULL identity triple: ref + run id +
+    # attempt. A receipt missing the run fields cannot bind (that is the
+    # round-3 contract — absence is not a match).
+    r = {"client_ref": ref, "status": "branch_pushed_no_pr",
+         "branch": "remyx-recommendation/x",
+         "base_sha": "a" * 40, "head_sha": "b" * 40}
+    if run_id is not None:
+        r["github_run_id"] = str(run_id)
+        r["github_run_attempt"] = attempt
+    return r
 
 
 def test_stale_run_is_never_selected():
@@ -42,7 +49,7 @@ def test_stale_run_is_never_selected():
     verdict = bind_dispatch_runs(
         ref, DISPATCH_AT,
         [stale, fresh_pending],
-        {111: _receipt(ref), 222: None},   # stale run even carries the ref!
+        {111: _receipt(ref, 111), 222: None},  # stale run carries ref+id!
     )
     assert verdict["verdict"] == "pending"   # the fresh run is still open
     assert verdict["rejected_stale"] == 1    # the stale run can never bind
@@ -63,7 +70,7 @@ def test_unique_receipt_match_binds():
     other = _run(333, "2026-12-28T22:01:00Z")
     verdict = bind_dispatch_runs(
         ref, DISPATCH_AT, [run, other],
-        {222: _receipt(ref), 333: _receipt("ot-other")},
+        {222: _receipt(ref, 222), 333: _receipt("ot-other", 333)},
     )
     assert verdict["verdict"] == "bound"
     assert verdict["run"]["id"] == 222
@@ -78,7 +85,7 @@ def test_two_runs_claiming_same_ref_is_ambiguous_and_refused():
     r2 = _run(223, "2026-12-28T22:00:45Z")
     verdict = bind_dispatch_runs(
         ref, DISPATCH_AT, [r1, r2],
-        {222: _receipt(ref), 223: _receipt(ref)},
+        {222: _receipt(ref, 222), 223: _receipt(ref, 223)},
     )
     assert verdict["verdict"] == "ambiguous"
     assert sorted(verdict["matches"]) == [222, 223]

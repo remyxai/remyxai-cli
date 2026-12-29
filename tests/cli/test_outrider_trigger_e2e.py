@@ -36,6 +36,10 @@ def _mock_gh_factory(captured, *, declares_client_ref=True,
     def fake_workflow_declares_input(repo, branch, name, timeout_s=30.0):
         return declares_client_ref if name == "client-ref" else False
 
+    def fake_workflow_supports_correlation(repo, branch, timeout_s=30.0):
+        # the full contract (input declared + forwarded + receipt upload)
+        return declares_client_ref
+
     def fake_warn_wait(repo, wait_for_slot):
         pass
 
@@ -55,6 +59,8 @@ def _mock_gh_factory(captured, *, declares_client_ref=True,
         patch.object(oa, "_outrider_workflow_exists", fake_workflow_exists),
         patch.object(oa, "_workflow_declares_input",
                      fake_workflow_declares_input),
+        patch.object(oa, "_workflow_supports_correlation",
+                     fake_workflow_supports_correlation),
         patch.object(oa, "_warn_or_wait_for_queue", fake_warn_wait),
         patch.object(oa, "_dispatch_with_input_fallback", fake_dispatch),
         patch.object(oa, "_gh_runs_created_since", fake_runs_created_since),
@@ -93,7 +99,7 @@ def test_generated_ref_reaches_dispatch_payload():
     IN the dispatch payload, not just printed."""
     captured = _Captured()
     patches = _mock_gh_factory(captured)
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
         _run_trigger()
     assert captured.inputs is not None
     sent = captured.inputs.get("client-ref")
@@ -105,7 +111,7 @@ def test_generated_ref_reaches_dispatch_payload():
 def test_explicit_ref_transmitted_verbatim():
     captured = _Captured()
     patches = _mock_gh_factory(captured)
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
         _run_trigger(client_ref="caseb-fix-01")
     assert captured.inputs["client-ref"] == "caseb-fix-01"
 
@@ -113,7 +119,7 @@ def test_explicit_ref_transmitted_verbatim():
 def test_invalid_explicit_ref_refused_before_dispatch():
     captured = _Captured()
     patches = _mock_gh_factory(captured)
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
         with pytest.raises(click.UsageError):
             _run_trigger(client_ref="bad ref\npr_url=evil")
     assert captured.inputs is None, "no dispatch on invalid ref"
@@ -122,7 +128,7 @@ def test_invalid_explicit_ref_refused_before_dispatch():
 def test_empty_explicit_ref_refused():
     captured = _Captured()
     patches = _mock_gh_factory(captured)
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
         with pytest.raises(click.UsageError):
             _run_trigger(client_ref="")
     assert captured.inputs is None
@@ -133,7 +139,7 @@ def test_wait_on_unsupported_install_refuses_before_dispatch():
     spend a paid dispatch that can never be bound. Refuse BEFORE."""
     captured = _Captured()
     patches = _mock_gh_factory(captured, declares_client_ref=False)
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
         with pytest.raises(click.ClickException, match="No run was started"):
             _run_trigger(wait=True)
     assert captured.inputs is None, "no paid dispatch without correlation"
@@ -144,7 +150,12 @@ def test_wait_binds_identity_checked_receipt():
     the receipt's engineering outcome is reported as-is (failed stays
     failed — identity is separate from outcome)."""
     captured = _Captured()
-    run = {"id": 42, "created_at": "2030-01-01T00:00:01Z",
+    # created_at must be AFTER the dispatch instant (which is "now"):
+    # a future-dated run is stale by construction.
+    import time as _time
+    run = {"id": 42,
+           "created_at": _time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                        _time.gmtime(_time.time() + 2)),
            "status": "completed", "run_attempt": 2}
     receipt = {"client_ref": None, "status": "claude_failed",
                "github_run_id": "42", "github_run_attempt": "2"}
@@ -162,7 +173,7 @@ def test_wait_binds_identity_checked_receipt():
     def receipts_by_ref(repo, run_id, timeout_s=60.0):
         return captured.receipts.get(run_id)
 
-    with patches[0], patches[1], patches[2], patches[3], patches[4], \
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], \
             patch.object(oa, "_dispatch_with_input_fallback",
                          dispatch_and_capture_receipt), \
             patch.object(oa, "_gh_runs_created_since",

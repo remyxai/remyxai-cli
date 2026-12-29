@@ -895,12 +895,14 @@ def test_an_unrecognized_bare_model_still_only_warns(monkeypatch):
 
     monkeypatch.setenv("REMYXAI_API_KEY", "test-key")
     monkeypatch.setenv("REMYX_API_KEY", "test-key")
-    result = CliRunner().invoke(cli, [
-        "outrider", "setup-local", "--repo", "owner/name",
-        "--interest", "00000000-0000-0000-0000-000000000000",
-        "--two-tier", "--drafter-model", "some-new-model-9",
-        "--dry-run", "--yes",
-    ])
+    with patch.object(outrider_local, "_fetch_outrider_template",
+                      return_value=_FAKE_DRAFTER_TEMPLATE):
+        result = CliRunner().invoke(cli, [
+            "outrider", "setup-local", "--repo", "owner/name",
+            "--interest", "00000000-0000-0000-0000-000000000000",
+            "--two-tier", "--drafter-model", "some-new-model-9",
+            "--dry-run", "--yes",
+        ])
     assert result.exit_code == 0, result.output
     assert "can't tell which backend" in result.output
 
@@ -1273,11 +1275,13 @@ def test_two_tier_with_the_default_agent_still_derives_anthropic(monkeypatch):
     monkeypatch.setenv("REMYXAI_API_KEY", "test-key")
     monkeypatch.setenv("REMYX_API_KEY", "test-key")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x-long-enough-test-value")
-    result = CliRunner().invoke(cli, [
-        "outrider", "setup-local", "--repo", "owner/name",
-        "--interest", "00000000-0000-0000-0000-000000000000",
-        "--two-tier", "--dry-run", "--yes",
-    ])
+    with patch.object(outrider_local, "_fetch_outrider_template",
+                      return_value=_FAKE_DRAFTER_TEMPLATE):
+        result = CliRunner().invoke(cli, [
+            "outrider", "setup-local", "--repo", "owner/name",
+            "--interest", "00000000-0000-0000-0000-000000000000",
+            "--two-tier", "--dry-run", "--yes",
+        ])
     assert result.exit_code == 0, result.output
 
 
