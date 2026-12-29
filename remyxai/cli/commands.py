@@ -33,6 +33,7 @@ from remyxai.cli.outrider_actions import (
     handle_outrider_init,
     handle_outrider_trigger,
     handle_set_provider_secret,
+    handle_outrider_bind,
 )
 from remyxai.cli.outrider_local import (
     TWO_TIER_BACKEND_CHOICES,
@@ -1200,6 +1201,18 @@ def outrider_setup_local(
                   "suits a human-vetted warm-start branch that a strict "
                   "full-reference-port audit would wrongly block."
               ))
+@click.option("--client-ref", "client_ref", default=None,
+              help="Correlation id binding this dispatch request to ITS run "
+                   "(the dispatch API returns no run id, so polling "
+                   "`gh run list` can select a stale run). Auto-generated "
+                   "when omitted; echoed by the run to its outputs and its "
+                   "execution-receipt artifact.")
+@click.option("--wait", "wait", is_flag=True, default=False,
+              help="Wait for the run bound to the client-ref and verify the "
+                   "binding from the run's receipt artifact, rejecting "
+                   "stale and ambiguous matches by construction.")
+@click.option("--wait-minutes", "wait_minutes", default=30, show_default=True,
+              type=int, help="How long --wait polls before giving up.")
 @click.option("--wait-for-slot", "wait_for_slot", is_flag=True, default=False,
               help=(
                   "If an Outrider run is already pending on the repo, wait for "
@@ -1213,7 +1226,7 @@ def outrider_trigger(repo, search_method, pin_arxiv, brief, interest_id, ref,
                      publish, start_from_ref, lead_content,
                      lead_content_file, staged_synthesis,
                      test_integration_policy, fidelity_policy,
-                     wait_for_slot):
+                     wait_for_slot, client_ref, wait, wait_minutes):
     """
     Dispatch a one-shot Outrider run on a repo via workflow_dispatch.
 
@@ -1305,7 +1318,29 @@ def outrider_trigger(repo, search_method, pin_arxiv, brief, interest_id, ref,
         test_integration_policy=test_integration_policy,
         fidelity_policy=fidelity_policy,
         wait_for_slot=wait_for_slot,
+        client_ref=client_ref, wait=wait, wait_minutes=wait_minutes,
     )
+
+
+@outrider.command("bind")
+@click.option("--repo", "repo", default=None,
+              help="Target repo (owner/name). Defaults to the cwd's git remote.")
+@click.option("--client-ref", "client_ref", required=True,
+              help="The correlation id printed by the original trigger.")
+@click.option("--since", "since", default=None,
+              help="Dispatch instant, ISO-8601 Z (default: last 24h).")
+@click.option("--wait-minutes", "wait_minutes", default=30, show_default=True,
+              type=int, help="How long to poll before giving up.")
+def outrider_bind(repo, client_ref, since, wait_minutes):
+    """Bind a PRIOR dispatch to its run — read-only, never dispatches.
+
+    Recovery path for `trigger --wait` timeouts and for bindings of
+    dispatches made before --wait existed. Polls the run bound to the
+    client-ref (identity-checked: ref + GitHub run id + attempt) and
+    prints the receipt's verdict.
+    """
+    handle_outrider_bind(repo=repo, client_ref=client_ref, since=since,
+                         wait_minutes=wait_minutes)
 
 
 @outrider.command("set-provider-secret")

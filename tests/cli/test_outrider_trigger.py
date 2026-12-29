@@ -189,7 +189,12 @@ def test_trigger_happy_path_with_search_method(monkeypatch, capsys):
 
     out = capsys.readouterr().out
     assert "Dispatched" in out
-    assert "runs/123" in out
+    # The "latest run" URL is deliberately NOT presented as this
+    # dispatch's run (it may belong to a different dispatch) — binding is
+    # by client-ref, read-only.
+    assert "runs/123" not in out
+    assert "client-ref: " in out
+    assert "outrider bind --repo owner/name" in out
 
 
 def test_trigger_uses_explicit_ref(monkeypatch):
