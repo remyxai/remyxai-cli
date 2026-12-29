@@ -1200,6 +1200,18 @@ def outrider_setup_local(
                   "suits a human-vetted warm-start branch that a strict "
                   "full-reference-port audit would wrongly block."
               ))
+@click.option("--client-ref", "client_ref", default=None,
+              help="Correlation id binding this dispatch request to ITS run "
+                   "(the dispatch API returns no run id, so polling "
+                   "`gh run list` can select a stale run). Auto-generated "
+                   "when omitted; echoed by the run to its outputs and its "
+                   "execution-receipt artifact.")
+@click.option("--wait", "wait", is_flag=True, default=False,
+              help="Wait for the run bound to the client-ref and verify the "
+                   "binding from the run's receipt artifact, rejecting "
+                   "stale and ambiguous matches by construction.")
+@click.option("--wait-minutes", "wait_minutes", default=30, show_default=True,
+              type=int, help="How long --wait polls before giving up.")
 @click.option("--wait-for-slot", "wait_for_slot", is_flag=True, default=False,
               help=(
                   "If an Outrider run is already pending on the repo, wait for "
@@ -1213,7 +1225,7 @@ def outrider_trigger(repo, search_method, pin_arxiv, brief, interest_id, ref,
                      publish, start_from_ref, lead_content,
                      lead_content_file, staged_synthesis,
                      test_integration_policy, fidelity_policy,
-                     wait_for_slot):
+                     wait_for_slot, client_ref, wait, wait_minutes):
     """
     Dispatch a one-shot Outrider run on a repo via workflow_dispatch.
 
@@ -1305,6 +1317,7 @@ def outrider_trigger(repo, search_method, pin_arxiv, brief, interest_id, ref,
         test_integration_policy=test_integration_policy,
         fidelity_policy=fidelity_policy,
         wait_for_slot=wait_for_slot,
+        client_ref=client_ref, wait=wait, wait_minutes=wait_minutes,
     )
 
 
