@@ -1369,6 +1369,31 @@ def _gh_dispatch_outrider(repo, branch, inputs):
 # receipt carries the ref — rejecting stale, ambiguous and misbound
 # matches by construction.
 
+def _workflow_declares_input(repo: str, branch: str, name: str,
+                             timeout_s: float = 30.0) -> bool:
+    """Does the installed outrider.yml declare this workflow_dispatch input?
+
+    Reads the raw workflow file from the repo at ``branch`` and checks for
+    the input declaration. Template-level check (a YAML parse would be
+    stricter, but this answers the only question that matters before a
+    paid dispatch: will the input be accepted AND forwarded).
+    """
+    r = subprocess.run(
+        ["gh", "api", f"/repos/{repo}/contents/.github/workflows/"
+         f"{WORKFLOW_FILENAME}?ref={branch}",
+         "--jq", ".content"],
+        capture_output=True, text=True, timeout=timeout_s,
+    )
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        return False
+    import base64
+    try:
+        raw = base64.b64decode("".join(r.stdout.split())).decode("utf-8")
+    except Exception:
+        return False
+    return bool(re.search(rf"^\s+{re.escape(name)}:\s*$", raw, re.M))
+
+
 RECEIPT_ARTIFACT_NAME = "outrider-execution-receipt"
 CLIENT_REF_PATTERN = re.compile(r"[A-Za-z0-9._:@-]{0,128}")
 
@@ -1380,11 +1405,17 @@ def _new_client_ref() -> str:
 
 
 def _gh_runs_created_since(repo: str, since_iso: str,
-                           timeout_s: float = 30.0) -> list:
-    """Workflow runs created at/after ``since_iso`` (ISO-8601 Z)."""
+                           timeout_s: float = 30.0,
+                           workflow: str = WORKFLOW_FILENAME) -> list:
+    """Runs of ONE workflow created at/after ``since_iso`` (ISO-8601 Z).
+
+    Workflow-scoped: polling all repository workflows would let a run of
+    some OTHER workflow (same instant, different ref semantics) become a
+    binding candidate."""
     r = subprocess.run(
         ["gh", "api", "--paginate",
-         f"/repos/{repo}/actions/runs?created=>={since_iso}", "--jq",
+         f"/repos/{repo}/actions/workflows/{workflow}/runs"
+         f"?created=>={since_iso}", "--jq",
          ".workflow_runs[] | {id, created_at, status, conclusion, "
          "run_attempt}"],
         capture_output=True, text=True, timeout=timeout_s,
@@ -1421,15 +1452,21 @@ def _gh_receipt_for_run(repo: str, run_id,
     )
     if r.returncode != 0 or not (r.stdout or "").strip():
         return None
-    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
-    if not lines:
+    artifacts = []
+    for ln in r.stdout.splitlines():
+        if ln.strip():
+            try:
+                artifacts.append(json.loads(ln))
+            except json.JSONDecodeError:
+                return None
+    live = [a for a in artifacts if not a.get("expired")]
+    if not live:
         return None
-    try:
-        artifact = json.loads(lines[-1])
-    except json.JSONDecodeError:
+    if len(live) > 1:
+        # Two same-named receipt artifacts on one run is itself anomalous;
+        # binding from an arbitrary one would be a guess.
         return None
-    if artifact.get("expired"):
-        return None
+    artifact = live[0]
     import io
     import zipfile
     d = subprocess.run(
@@ -1447,6 +1484,28 @@ def _gh_receipt_for_run(repo: str, run_id,
         return None
 
 
+def _receipt_identity_ok(receipt: dict, run: dict,
+                         client_ref: str) -> bool:
+    """The receipt must identify THIS GitHub run — ref alone is not enough.
+
+    client_ref + github_run_id must both match, and the attempt must match
+    when the receipt carries one (a re-run of the same workflow shares the
+    run id but gets a new attempt; binding to the wrong attempt would
+    present stale artifacts as this dispatch's evidence).
+    """
+    if str(receipt.get("client_ref") or "") != str(client_ref):
+        return False
+    run_id = str(run.get("id"))
+    receipt_run = str(receipt.get("github_run_id") or "")
+    if receipt_run and receipt_run != run_id:
+        return False
+    attempt = str(run.get("run_attempt") or "1")
+    receipt_attempt = str(receipt.get("github_run_attempt") or "")
+    if receipt_attempt and receipt_attempt != attempt:
+        return False
+    return True
+
+
 def bind_dispatch_runs(client_ref: str, dispatch_iso: str,
                        runs: list, receipts: dict) -> dict:
     """Pure run-binding decision — the stale/ambiguous guard.
@@ -1457,20 +1516,27 @@ def bind_dispatch_runs(client_ref: str, dispatch_iso: str,
     Verdicts:
       * a run created BEFORE the dispatch instant is stale BY CONSTRUCTION
         and never considered (it cannot carry this request's ref);
-      * exactly one candidate whose receipt carries the ref → bound;
-      * more than one → ambiguous: refuse rather than guess;
-      * none with a matching receipt → unbound (covers: still running, a
-        too-old install that drops the client-ref input, or a wrong run).
+      * identity is validated as a triple — client_ref, GitHub run id, and
+        run attempt — not the ref alone;
+      * exactly one terminal candidate matches AND no outstanding
+        (non-terminal) candidate remains that could still claim the ref
+        when it finishes → bound;
+      * more than one match → ambiguous: refuse rather than guess;
+      * outstanding candidates remain → pending: uniqueness is not yet
+        assertable;
+      * otherwise → unbound (covers: a too-old install that drops the
+        client-ref input, or a wrong run).
     """
     stale = [r for r in runs
              if str(r.get("created_at", "")) < dispatch_iso]
     candidates = [r for r in runs if r not in stale]
+    outstanding = [r for r in candidates if r.get("status") != "completed"]
     matched = []
     for r in candidates:
         receipt = receipts.get(r["id"])
-        if receipt and receipt.get("client_ref") == client_ref:
+        if receipt and _receipt_identity_ok(receipt, r, client_ref):
             matched.append((r, receipt))
-    if len(matched) == 1:
+    if len(matched) == 1 and not outstanding:
         run, receipt = matched[0]
         return {"verdict": "bound", "run": run, "receipt": receipt,
                 "rejected_stale": len(stale), "candidates": len(candidates)}
@@ -1478,6 +1544,13 @@ def bind_dispatch_runs(client_ref: str, dispatch_iso: str,
         return {"verdict": "ambiguous",
                 "matches": [m[0]["id"] for m in matched],
                 "candidates": len(candidates)}
+    if outstanding:
+        # Uniqueness is not yet assertable: an outstanding candidate may
+        # still claim the ref when it completes. Keep polling instead of
+        # binding a possibly-non-unique match now.
+        return {"verdict": "pending", "candidates": len(candidates),
+                "outstanding": [r["id"] for r in outstanding],
+                "rejected_stale": len(stale)}
     return {"verdict": "unbound", "candidates": len(candidates),
             "rejected_stale": len(stale)}
 
@@ -1825,6 +1898,32 @@ def handle_outrider_trigger(
             f"explicitly (e.g. --ref main)."
         )
 
+    # Correlation ref — generated and validated BEFORE the dispatch inputs
+    # are constructed (the round-1 blocker: the ref was generated after the
+    # inputs dict was built, so the auto-generated id never reached the
+    # workflow). An explicit EMPTY ref is also refused: correlation
+    # requested but no identity supplied.
+    if client_ref is None:
+        client_ref = _new_client_ref()
+    elif not client_ref or not CLIENT_REF_PATTERN.fullmatch(client_ref):
+        raise click.UsageError(
+            f"--client-ref {client_ref!r} is invalid: it must be nonempty "
+            f"and match [A-Za-z0-9._:@-], max 128 chars (the runner echoes "
+            f"it into $GITHUB_OUTPUT, where other characters could inject "
+            f"outputs)."
+        )
+    if wait:
+        # --wait makes correlation REQUIRED: an install that doesn't
+        # declare the input would run a PAID dispatch whose run can never
+        # be bound. Refuse before spending, not after.
+        if not _workflow_declares_input(resolved_repo, branch, "client-ref"):
+            raise click.ClickException(
+                f"{resolved_repo}'s installed outrider.yml does not declare "
+                f"the client-ref input, so --wait could never bind this "
+                f"dispatch. No run was started. Re-provision first:\n"
+                f"    remyxai outrider init --repo {resolved_repo} --force"
+            )
+
     inputs = {
         "search-method": search_method or "",
         "pin-arxiv": pin_arxiv or "",
@@ -1902,19 +2001,6 @@ def handle_outrider_trigger(
                 f"unrecognised model id, that is why.",
                 fg="yellow",
             )
-
-    # Correlation ref: unique per dispatch so the caller can bind THIS
-    # request to ITS run (the dispatch API returns no run id). User-supplied
-    # refs are validated with the same charset the runner enforces before
-    # echoing into $GITHUB_OUTPUT.
-    if client_ref is None:
-        client_ref = _new_client_ref()
-    elif not CLIENT_REF_PATTERN.fullmatch(client_ref):
-        raise click.UsageError(
-            f"--client-ref {client_ref!r} is invalid: use only "
-            f"[A-Za-z0-9._:@-], max 128 chars (the runner echoes it into "
-            f"$GITHUB_OUTPUT, where other characters could inject outputs)."
-        )
 
     # A pending run means this dispatch cancels it (static concurrency group).
     _warn_or_wait_for_queue(resolved_repo, wait_for_slot)
@@ -1998,31 +2084,39 @@ def handle_outrider_trigger(
             f"{resolved_repo} --force",
             fg="yellow",
         )
-    url = _gh_latest_run_url(resolved_repo)
-    if url:
-        click.echo(f"  Run: {url}")
-    else:
-        click.echo(f"  Run: https://github.com/{resolved_repo}/actions")
-
+    # The "latest run" is NOT necessarily this dispatch's run — never
+    # present it as such. Binding happens via the receipt, read-only.
+    click.echo(
+        f"  Runs listing: https://github.com/{resolved_repo}/actions"
+        f" (the latest run shown there may not be this dispatch's — bind"
+        f" by client-ref, don't trust list order)")
     if not wait:
-        # Print the ref prominently: it is the binding key for any later
-        # `--wait` recovery or downstream tooling.
+        # Read-only recovery path: never re-dispatch to recover a binding.
         click.echo(
-            "  To bind this dispatch to its run (rejecting stale/ambiguous "
-            "ones), re-run with --wait, or match outputs by client-ref."
-        )
+            "  To bind this dispatch to its run, use the read-only command:\n"
+            f"    remyxai outrider bind --repo {resolved_repo} "
+            f"--client-ref {client_ref}")
         return
 
-    # ── --wait: bind by receipt, not by list order ──
+def _wait_and_bind(repo: str, client_ref: str, dispatch_iso: str,
+                   wait_minutes: int) -> dict:
+    """Read-only: poll ONE workflow for the run bound to ``client_ref``.
+
+    Binding requires the identity triple (client_ref + GitHub run id +
+    attempt) on exactly one terminal run with no outstanding candidates
+    that could still claim the ref. Never dispatches anything — this is
+    the recovery path for triggers whose binding timed out or was never
+    awaited.
+    """
     deadline = time.monotonic() + wait_minutes * 60
     click.echo(f"  waiting for the run bound to {client_ref} "
                f"(up to {wait_minutes} min)…")
     while time.monotonic() < deadline:
-        runs = _gh_runs_created_since(resolved_repo, dispatch_iso)
+        runs = _gh_runs_created_since(repo, dispatch_iso)
         receipts = {}
         terminal = [r for r in runs if r.get("status") == "completed"]
         for r in terminal:
-            receipts[r["id"]] = _gh_receipt_for_run(resolved_repo, r["id"])
+            receipts[r["id"]] = _gh_receipt_for_run(repo, r["id"])
         verdict = bind_dispatch_runs(client_ref, dispatch_iso, terminal,
                                      receipts)
         if verdict["verdict"] == "bound":
@@ -2039,21 +2133,51 @@ def handle_outrider_trigger(
                 f"  test_invocations_observed="
                 f"{receipt.get('test_invocations_observed')}  "
                 f"gate_denial_count={receipt.get('gate_denial_count')}")
-            return
+            return verdict
         if verdict["verdict"] == "ambiguous":
             raise click.ClickException(
                 f"{len(verdict['matches'])} runs claim client-ref "
                 f"{client_ref!r} — ambiguous binding; inspect each before "
                 "trusting either: "
                 + ", ".join(
-                    f"https://github.com/{resolved_repo}/actions/runs/{m}"
+                    f"https://github.com/{repo}/actions/runs/{m}"
                     for m in verdict["matches"]))
         time.sleep(15)
     raise click.ClickException(
         f"timed out after {wait_minutes} min with no run bound to "
-        f"client-ref {client_ref!r}. The run may still be executing; check "
-        f"https://github.com/{resolved_repo}/actions and the "
-        f"{RECEIPT_ARTIFACT_NAME} artifact.")
+        f"client-ref {client_ref!r}. The run may still be executing. "
+        f"Recover WITHOUT dispatching again:\n"
+        f"    remyxai outrider bind --repo {repo} "
+        f"--client-ref {client_ref}")
+
+
+def handle_outrider_bind(repo, client_ref, since, wait_minutes):
+    """Read-only binding of a PRIOR dispatch to its run.
+
+    Never dispatches. ``--since`` is the dispatch instant (ISO-8601 Z);
+    when omitted, the last 24h of the workflow's runs are considered.
+    This is the recovery path for `trigger --wait` timeouts and for
+    binding a dispatch that was made before --wait existed.
+    """
+    resolved_repo = _normalize_repo(repo) if repo else _detect_github_repo_from_cwd()
+    if not resolved_repo:
+        raise click.UsageError(
+            "Could not determine target repo. Pass --repo owner/name.")
+    if not client_ref or not CLIENT_REF_PATTERN.fullmatch(client_ref):
+        raise click.UsageError(
+            f"--client-ref {client_ref!r} is invalid: nonempty, "
+            f"[A-Za-z0-9._:@-], max 128.")
+    if not since:
+        since = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ",
+            time.gmtime(time.time() - 24 * 3600))
+    click.echo(f"binding {resolved_repo} runs since {since} to "
+               f"client-ref {client_ref} (read-only; nothing is "
+               f"dispatched)…")
+    return _wait_and_bind(resolved_repo, client_ref, since, wait_minutes)
+
+
+    _wait_and_bind(resolved_repo, client_ref, dispatch_iso, wait_minutes)
 
 
 # ─── set-provider-secret ──────────────────────────────────────────────────

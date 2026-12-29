@@ -33,6 +33,7 @@ from remyxai.cli.outrider_actions import (
     handle_outrider_init,
     handle_outrider_trigger,
     handle_set_provider_secret,
+    handle_outrider_bind,
 )
 from remyxai.cli.outrider_local import (
     TWO_TIER_BACKEND_CHOICES,
@@ -1319,6 +1320,27 @@ def outrider_trigger(repo, search_method, pin_arxiv, brief, interest_id, ref,
         wait_for_slot=wait_for_slot,
         client_ref=client_ref, wait=wait, wait_minutes=wait_minutes,
     )
+
+
+@outrider.command("bind")
+@click.option("--repo", "repo", default=None,
+              help="Target repo (owner/name). Defaults to the cwd's git remote.")
+@click.option("--client-ref", "client_ref", required=True,
+              help="The correlation id printed by the original trigger.")
+@click.option("--since", "since", default=None,
+              help="Dispatch instant, ISO-8601 Z (default: last 24h).")
+@click.option("--wait-minutes", "wait_minutes", default=30, show_default=True,
+              type=int, help="How long to poll before giving up.")
+def outrider_bind(repo, client_ref, since, wait_minutes):
+    """Bind a PRIOR dispatch to its run — read-only, never dispatches.
+
+    Recovery path for `trigger --wait` timeouts and for bindings of
+    dispatches made before --wait existed. Polls the run bound to the
+    client-ref (identity-checked: ref + GitHub run id + attempt) and
+    prints the receipt's verdict.
+    """
+    handle_outrider_bind(repo=repo, client_ref=client_ref, since=since,
+                         wait_minutes=wait_minutes)
 
 
 @outrider.command("set-provider-secret")

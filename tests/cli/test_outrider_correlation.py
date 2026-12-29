@@ -44,8 +44,17 @@ def test_stale_run_is_never_selected():
         [stale, fresh_pending],
         {111: _receipt(ref), 222: None},   # stale run even carries the ref!
     )
-    assert verdict["verdict"] == "unbound"
-    assert verdict["rejected_stale"] == 1
+    assert verdict["verdict"] == "pending"   # the fresh run is still open
+    assert verdict["rejected_stale"] == 1    # the stale run can never bind
+    # and once the fresh run completes WITHOUT the ref, it stays unbound:
+    fresh_pending["status"] = "completed"
+    verdict2 = bind_dispatch_runs(
+        ref, DISPATCH_AT,
+        [stale, fresh_pending],
+        {111: _receipt(ref), 222: {"client_ref": ""}},
+    )
+    assert verdict2["verdict"] == "unbound"
+    assert verdict2["rejected_stale"] == 1
 
 
 def test_unique_receipt_match_binds():
@@ -86,7 +95,15 @@ def test_newer_run_without_the_ref_does_not_win():
         ref, DISPATCH_AT, [theirs, mine],
         {333: _receipt("ot-theirs"), 222: None},
     )
-    assert verdict["verdict"] == "unbound"
+    # theirs completed with another ref and CANNOT bind; mine is still
+    # open, so the verdict is pending-until-quiet, then unbound.
+    assert verdict["verdict"] == "pending"
+    mine["status"] = "completed"
+    verdict2 = bind_dispatch_runs(
+        ref, DISPATCH_AT, [theirs, mine],
+        {333: _receipt("ot-theirs"), 222: {"client_ref": ""}},
+    )
+    assert verdict2["verdict"] == "unbound"
 
 
 def test_old_install_without_client_ref_stays_unbound():
