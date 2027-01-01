@@ -1637,11 +1637,16 @@ def _dispatch_with_input_fallback(repo, branch, inputs, required=()):
         return ok, stderr, []
     essential = sorted(undeclared & set(required))
     if essential:
+        spend_bound = (
+            "\n  `claude-timeout` carries this run's authorized spend "
+            "bound; without it the workflow's baked default applies, which "
+            "is NOT the bound that was authorized." if "claude-timeout" in essential else "")
         return False, (
             f"this install's workflow doesn't declare "
             f"{', '.join(essential)}, which this dispatch needs — not "
             f"retrying without it. Re-provision the install first:\n"
             f"    remyxai outrider init --repo {repo} --force"
+            f"{spend_bound}"
         ), sorted(undeclared)
     pruned = {k: v for k, v in inputs.items() if k not in undeclared}
     unsafe = _retry_is_safe(pruned, undeclared)
@@ -2078,6 +2083,18 @@ def handle_outrider_trigger(
         # self-heal must not silently dispatch without it (that run could
         # never be bound — a paid, unbindable dispatch).
         required_inputs = tuple(required_inputs) + ("client-ref",)
+    if agent_timeout:
+        # An explicitly requested --agent-timeout is an authorized spend
+        # bound, not a preference. With no provider-side monetary or token
+        # ceiling, execution duration is one of the few real exposure
+        # controls — dropping the input swaps the authorized bound for
+        # whatever the workflow bakes in (observed W#4, 2027-01-01:
+        # authorized 1500s, baked 3600s, dispatched anyway under a yellow
+        # warning, live 3m38s before human cancellation). Refuse rather
+        # than warn: a warning does not restore the authorization. The
+        # refusal happens on the first 422, before the retry that would
+        # create the remote run.
+        required_inputs = tuple(required_inputs) + ("claude-timeout",)
     ok, stderr, dropped = _dispatch_with_input_fallback(
         resolved_repo, branch, inputs,
         required=required_inputs,
