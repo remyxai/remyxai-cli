@@ -34,6 +34,7 @@ from remyxai.cli.outrider_actions import (
     handle_outrider_trigger,
     handle_set_provider_secret,
     handle_outrider_bind,
+    handle_outrider_preflight,
 )
 from remyxai.cli.outrider_local import (
     TWO_TIER_BACKEND_CHOICES,
@@ -1341,6 +1342,41 @@ def outrider_bind(repo, client_ref, since, wait_minutes):
     """
     handle_outrider_bind(repo=repo, client_ref=client_ref, since=since,
                          wait_minutes=wait_minutes)
+
+
+@outrider.command("preflight")
+@click.option("--repo", "repo", required=True,
+              help="Target repo (owner/name).")
+@click.option("--ref", "ref", required=True,
+              help="Branch or tag NAME (what the dispatch API accepts) or a "
+                   "40-hex SHA (resolved and compared against --expect-sha).")
+@click.option("--expect-sha", "expect_sha", default=None,
+              help="The plan's pinned commit — verified against the "
+                   "resolved ref so a drifted fork cannot silently "
+                   "become the dispatch base.")
+@click.option("--agent-timeout", "--claude-timeout", "agent_timeout",
+              type=int, default=None,
+              help="The authorized wall-clock SECONDS per agent phase. "
+                   "Verifies the workflow DECLARES and FORWARDS the "
+                   "timeout input — a declared input that never reaches "
+                   "the action is a fail, not a pass.")
+@click.option("--provider", "provider", default=None,
+              help="Provider to pair-check against the installed agent.")
+@click.option("--model", "model", default=None,
+              help="Model for the provider pair check.")
+def outrider_preflight(repo, ref, expect_sha, agent_timeout, provider, model):
+    """Verified, NON-SPENDING checks before an authorized dispatch.
+
+    Closes the gap the W#4 containment exposed: accepting a dispatch
+    input is not proof the authorized constraint survives the handoff.
+    Checks timeout units/range, resolves the dispatch ref to its commit
+    (verifying a pinned base), and verifies the installed workflow
+    actually forwards the requested timeout to the action. Fails closed:
+    unverifiable is a failure.
+    """
+    handle_outrider_preflight(repo=repo, ref=ref, expect_sha=expect_sha,
+                              agent_timeout=agent_timeout, provider=provider,
+                              model=model)
 
 
 @outrider.command("set-provider-secret")
