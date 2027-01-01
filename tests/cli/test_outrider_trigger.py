@@ -1440,3 +1440,84 @@ def test_cli_help_documents_brief():
     assert result.exit_code == 0
     assert "--brief" in result.output
     assert "@path" in result.output or "@design.md" in result.output
+
+
+def test_fallback_refuses_when_requested_timeout_is_undeclared():
+    """W#4 regression (2027-01-01): the installed workflow declared no
+    timeout input; the 422 self-heal dropped `claude-timeout`, printed a
+    yellow warning, and dispatched anyway — the run then executed on the
+    workflow's baked 3600s where 1500s had been authorized (no provider
+    monetary/token ceiling exists, so duration IS the spend bound) and had
+    to be cancelled by hand 3m38s in. An explicitly requested timeout is an
+    authorized execution constraint: dropping it must refuse on the FIRST
+    422, before the retry that would create the remote run."""
+    attempts = []
+
+    def fake_dispatch(repo, branch, inputs):
+        attempts.append(dict(inputs))
+        return (False, 'HTTP 422: Unexpected inputs provided: '
+                       '["claude-timeout"]')
+
+    with patch.object(outrider_actions, "_gh_dispatch_outrider",
+                      side_effect=fake_dispatch):
+        ok, stderr, dropped = outrider_actions._dispatch_with_input_fallback(
+            "owner/name", "main",
+            {"mode": "brief", "lead-content": "the spec",
+             "claude-timeout": "1500"},
+            required=("mode", "lead-content", "claude-timeout"),
+        )
+    assert ok is False
+    assert len(attempts) == 1, "must not retry: the retry creates the run"
+    assert "claude-timeout" in stderr and "--force" in stderr
+    assert "spend bound" in stderr, (
+        "the refusal must say WHY: the baked default is not the "
+        "authorized bound")
+    assert dropped == ["claude-timeout"]
+
+
+def test_explicit_timeout_refusal_surfaces_through_the_trigger(monkeypatch):
+    """The trigger must mark an explicitly-passed --agent-timeout as
+    non-droppable, so the refusal (not a warning) reaches the operator."""
+    monkeypatch.setattr(outrider_actions, "_outrider_workflow_exists",
+                        lambda repo: True)
+    monkeypatch.setattr(outrider_actions, "_gh_default_branch",
+                        lambda repo: "main")
+    monkeypatch.setattr(
+        outrider_actions, "_gh_dispatch_outrider",
+        lambda r, b, i: (False, 'HTTP 422: Unexpected inputs provided: '
+                                 '["claude-timeout"]'),
+    )
+    with pytest.raises(click.ClickException, match="claude-timeout"):
+        outrider_actions.handle_outrider_trigger(
+            repo="owner/name", search_method=None, pin_arxiv=None,
+            interest_id=None, ref=None, brief="do x",
+            agent_timeout=1500,
+        )
+
+
+def test_unset_timeout_still_drops_with_only_a_warning(monkeypatch):
+    """Compat guard: WITHOUT an explicit --agent-timeout, an install that
+    declares no timeout input still dispatches (drop + warn), so the new
+    refusal cannot brick legacy installs."""
+    attempts = []
+
+    def fake_dispatch(repo, branch, inputs):
+        attempts.append(dict(inputs))
+        if "claude-timeout" in inputs and inputs["claude-timeout"]:
+            return (False, 'HTTP 422: Unexpected inputs provided: '
+                           '["claude-timeout"]')
+        return (True, "")
+
+    monkeypatch.setattr(outrider_actions, "_outrider_workflow_exists",
+                        lambda repo: True)
+    monkeypatch.setattr(outrider_actions, "_gh_default_branch",
+                        lambda repo: "main")
+    monkeypatch.setattr(outrider_actions, "_gh_dispatch_outrider",
+                        fake_dispatch)
+    monkeypatch.setattr(outrider_actions, "_gh_latest_run_url",
+                        lambda r, sleep=None: None)
+    outrider_actions.handle_outrider_trigger(
+        repo="owner/name", search_method=None, pin_arxiv=None,
+        interest_id=None, ref=None, brief="do x",
+    )
+    assert len(attempts) >= 1

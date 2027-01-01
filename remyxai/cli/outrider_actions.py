@@ -1426,6 +1426,185 @@ RECEIPT_ARTIFACT_NAME = "outrider-execution-receipt"
 CLIENT_REF_PATTERN = re.compile(r"[A-Za-z0-9._:@-]{0,128}")
 
 
+# ─── preflight: verified, non-spending checks before an authorized dispatch ─
+#
+# The W#4 containment (2027-01-01) established that ACCEPTING a dispatch
+# input is not proof the authorized constraint survives the handoff: an
+# installed workflow can declare the input and still not forward it, or
+# not declare it at all (the observed case — the requested 1500s timeout
+# was dropped with a warning and the baked 3600s governed). The trigger
+# now refuses the undeclared case (required input); preflight closes the
+# remaining gap by verifying FORWARDING and reporting the effective bound
+# BEFORE anything is spent.
+
+TIMEOUT_INPUT_NAMES = ("claude-timeout", "agent-timeout")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
+
+
+def _resolve_dispatch_ref(repo: str, ref: str):
+    """Resolve a branch/tag/SHA to the commit a dispatch from it runs on.
+
+    The workflow-dispatch API accepts only branch/tag NAMES — a pinned
+    SHA is rejected with HTTP 422 (the W#4 attempt-2 finding). Preflight
+    therefore resolves whatever the operator pinned to its commit (and
+    verifies an --expect-sha pin against it) so the dispatch uses a NAME
+    while the PLAN keeps pinning a SHA.
+
+    Returns (resolved_sha, kind) or (None, error).
+    """
+    if _SHA_RE.match(ref):
+        r = subprocess.run(
+            ["gh", "api", f"/repos/{repo}/commits/{ref}", "--jq", ".sha"],
+            capture_output=True, text=True, timeout=30)
+        if r.returncode == 0 and _SHA_RE.match((r.stdout or "").strip()):
+            return (r.stdout.strip(), "sha")
+        return (None, f"commit {ref} not found on {repo}")
+    for kind, ns in (("branch", "heads"), ("tag", "tags")):
+        r = subprocess.run(
+            ["gh", "api", f"/repos/{repo}/git/ref/{ns}/{ref}",
+             "--jq", ".object.sha"],
+            capture_output=True, text=True, timeout=30)
+        if r.returncode == 0 and _SHA_RE.match((r.stdout or "").strip()):
+            return (r.stdout.strip(), kind)
+    return (None, f"ref {ref!r} is neither a branch, a tag, nor a 40-hex "
+                  f"sha on {repo} (the dispatch API only accepts names)")
+
+
+def _timeout_axis_of_workflow(body: str):
+    """(declared_name, forwarded_key, default_when_unset) for the timeout.
+
+    ``forwarded_key`` is the with:/env: key on an outrider action step
+    that carries ``${{ inputs.<timeout> }}`` — a declared input with no
+    such reference is the 'declared but not honored' failure mode and is
+    reported as NOT forwarded. ``default_when_unset`` is the input's
+    declared default (or the literal baked into the action mapping), so
+    the operator can see what an unset value would execute under.
+    """
+    declared = next((n for n in TIMEOUT_INPUT_NAMES
+                     if re.search(rf"^\s+{re.escape(n)}:\s*$", body, re.M)),
+                    None)
+    fwd = re.search(
+        rf"^\s+([A-Za-z_][\w-]*):\s*\$\{{\{{\s*inputs\."
+        rf"(claude-timeout|agent-timeout)\s*\}}\}}\s*$", body, re.M)
+    default = None
+    if declared:
+        # The declared input's default: scan the indented block that
+        # FOLLOWS the declaration line (more-indented lines only).
+        lines = body.splitlines()
+        decl_idx = next(i for i, ln in enumerate(lines)
+                        if re.match(rf"^\s*{re.escape(declared)}:\s*$", ln))
+        decl_indent = len(lines[decl_idx]) - len(lines[decl_idx].lstrip())
+        for ln in lines[decl_idx + 1:]:
+            if not ln.strip():
+                continue
+            indent = len(ln) - len(ln.lstrip())
+            if indent <= decl_indent:
+                break
+            d = re.match(r"^\s*default:\s*'?(\d+)'?\s*$", ln)
+            if d:
+                default = int(d.group(1))
+                break
+    if default is None:
+        baked = re.search(
+            rf"^\s+(?:claude-timeout|agent-timeout):\s*'(\d+)'\s*$",
+            body, re.M)
+        if baked:
+            default = int(baked.group(1))
+    return declared, (fwd.group(1) if fwd else None), default
+
+
+def handle_outrider_preflight(repo, ref, expect_sha=None, agent_timeout=None,
+                              provider=None, model=None):
+    """Verified, non-spending checks for an authorized dispatch. Fails
+    closed: any check that cannot be VERIFIED (not merely passed) is a
+    failure, because an unverified authorization constraint is how the
+    W#4 run ended up executing at 2.4x its authorized bound."""
+    failures, notes = [], []
+    click.echo(f"preflight: {repo} @ {ref}")
+
+    if agent_timeout is not None:
+        if not isinstance(agent_timeout, int) or agent_timeout < 60:
+            # Fail fast, before any remote call: invalid input must not
+            # cost a resolution or a fetch.
+            raise click.ClickException(
+                f"agent-timeout {agent_timeout!r} invalid: wall-clock "
+                f"SECONDS, minimum 60 (the W#4 attempt-1 unit error)")
+        click.echo(f"  timeout:        {agent_timeout}s (units/range ok)")
+
+    sha, kind = _resolve_dispatch_ref(repo, ref)
+    if sha is None:
+        failures.append(f"ref resolution failed: {kind}")
+    else:
+        click.echo(f"  ref resolves:   {kind} -> {sha}")
+        if expect_sha and expect_sha.lower() != sha.lower():
+            failures.append(
+                f"pinned base mismatch: {ref} resolves to {sha}, expected "
+                f"{expect_sha} — the plan's pin and the fork have diverged")
+        elif expect_sha:
+            click.echo(f"  pinned base:    verified == {expect_sha}")
+    if expect_sha and sha and expect_sha.lower() == sha.lower() \
+            and _SHA_RE.match(ref or ""):
+        notes.append(
+            "ref is a SHA: the dispatch API accepts branch/tag NAMES only "
+            "(HTTP 422); dispatch the branch name, keep the SHA as the pin")
+
+    body = _fetch_installed_workflow(repo, sha or ref) if sha or ref else None
+    if body is None:
+        failures.append(
+            "installed outrider.yml unreadable at the resolved commit — "
+            "cannot verify the timeout handoff; refusing to guess")
+    else:
+        declared, fwd_key, default = _timeout_axis_of_workflow(body)
+        if agent_timeout is not None:
+            if declared is None:
+                failures.append(
+                    "workflow declares NO timeout input: an explicit "
+                    "--agent-timeout cannot be honored (the trigger now "
+                    "refuses this). Re-provision first:\n"
+                    f"    remyxai outrider init --repo {repo} --force")
+            elif fwd_key is None:
+                failures.append(
+                    f"workflow declares `{declared}` but never forwards it "
+                    f"to the action (no ${{{{ inputs.{declared} }}}}"
+                    " mapping on an outrider step) — declared is not "
+                    "honored. Re-provision the workflow.")
+            else:
+                click.echo(
+                    f"  timeout handoff: declared `{declared}`, forwarded "
+                    f"via `{fwd_key}`, unset default "
+                    f"{default if default is not None else '(action default)'}")
+        elif declared:
+            notes.append(
+                f"no --agent-timeout requested; unset execution would run "
+                f"under the workflow default "
+                f"({default if default is not None else 'action default'})")
+        if provider:
+            installed = _provisioned_agent(repo, ref=sha or ref)
+            if installed:
+                problem = agent_matrix.first_error(
+                    agent_matrix.check_pair(installed, provider, model or ""))
+                if problem:
+                    failures.append(
+                        f"agent/provider pair: {installed} + {provider} — "
+                        f"{problem.message}")
+                else:
+                    click.echo(f"  agent/provider: {installed} + {provider} ok")
+
+    for n in notes:
+        click.secho(f"  note: {n}", fg="yellow")
+    if failures:
+        for f in failures:
+            click.secho(f"  FAIL: {f}", fg="red", bold=True)
+        raise click.ClickException(
+            "preflight FAILED — do not dispatch until every check is "
+            "verifiably green")
+    click.secho("✓ preflight green — every requested constraint is "
+                "verifiably honored at the resolved commit", fg="green",
+                bold=True)
+    return {"resolved_sha": sha, "ref_kind": kind, "failures": failures,
+            "notes": notes}
+
+
 def _new_client_ref() -> str:
     import secrets
     return "ot-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + (
@@ -1637,11 +1816,16 @@ def _dispatch_with_input_fallback(repo, branch, inputs, required=()):
         return ok, stderr, []
     essential = sorted(undeclared & set(required))
     if essential:
+        spend_bound = (
+            "\n  `claude-timeout` carries this run's authorized spend "
+            "bound; without it the workflow's baked default applies, which "
+            "is NOT the bound that was authorized." if "claude-timeout" in essential else "")
         return False, (
             f"this install's workflow doesn't declare "
             f"{', '.join(essential)}, which this dispatch needs — not "
             f"retrying without it. Re-provision the install first:\n"
             f"    remyxai outrider init --repo {repo} --force"
+            f"{spend_bound}"
         ), sorted(undeclared)
     pruned = {k: v for k, v in inputs.items() if k not in undeclared}
     unsafe = _retry_is_safe(pruned, undeclared)
@@ -2078,6 +2262,18 @@ def handle_outrider_trigger(
         # self-heal must not silently dispatch without it (that run could
         # never be bound — a paid, unbindable dispatch).
         required_inputs = tuple(required_inputs) + ("client-ref",)
+    if agent_timeout:
+        # An explicitly requested --agent-timeout is an authorized spend
+        # bound, not a preference. With no provider-side monetary or token
+        # ceiling, execution duration is one of the few real exposure
+        # controls — dropping the input swaps the authorized bound for
+        # whatever the workflow bakes in (observed W#4, 2027-01-01:
+        # authorized 1500s, baked 3600s, dispatched anyway under a yellow
+        # warning, live 3m38s before human cancellation). Refuse rather
+        # than warn: a warning does not restore the authorization. The
+        # refusal happens on the first 422, before the retry that would
+        # create the remote run.
+        required_inputs = tuple(required_inputs) + ("claude-timeout",)
     ok, stderr, dropped = _dispatch_with_input_fallback(
         resolved_repo, branch, inputs,
         required=required_inputs,
